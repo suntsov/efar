@@ -336,7 +336,7 @@ When NO-SWITCH? is t then don't switch to eFar buffer."
       
       ;; go to default-directory of current buffer if function is called with prefix argument
       (when go-to-dir
-	(efar-go-to-dir go-to-dir :left)
+	(efar-go-to-dir go-to-dir (efar-get :current-panel))
 	(efar-write-enable (efar-redraw)))
       
       (unless no-switch? (efar-do-suggest-hint)))
