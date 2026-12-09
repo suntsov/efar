@@ -1,8 +1,5 @@
 # melpazoid <https://github.com/riscy/melpazoid> build checks.
 
-# If your package is on GitHub, enable melpazoid's checks by copying this file
-# to .github/workflows/melpazoid.yml and modifying RECIPE and EXIST_OK below.
-
 name: melpazoid
 on: [push, pull_request]
 
@@ -14,20 +11,25 @@ jobs:
     
     - name: Fix apt repository configuration
       run: |
-        # Remove custom mirror configuration that may cause issues
+        # 1. Удаляем проблемный файл зеркал (если он вдруг есть)
         sudo rm -f /etc/apt/apt-mirrors.txt
         
-        # Get the current Ubuntu codename
+        # 2. Полностью очищаем директорию с дополнительными источниками, 
+        # чтобы удалить любые ссылки на несуществующий mirrorlist
+        sudo rm -rf /etc/apt/sources.list.d/*
+        
+        # 3. Получаем кодовое имя текущего релиза Ubuntu (например, noble или jammy)
         CODENAME=$(lsb_release -cs)
         
-        # Restore standard Ubuntu repositories
+        # 4. Записываем чистый, стандартный sources.list
         sudo tee /etc/apt/sources.list > /dev/null <<EOF
         deb http://archive.ubuntu.com/ubuntu ${CODENAME} main restricted universe multiverse
         deb http://archive.ubuntu.com/ubuntu ${CODENAME}-updates main restricted universe multiverse
         deb http://security.ubuntu.com/ubuntu ${CODENAME}-security main restricted universe multiverse
         EOF
         
-        # Update package lists
+        # 5. Очищаем кэш и обновляем списки пакетов
+        sudo apt-get clean
         sudo apt-get update
         
     - name: Set up Python
