@@ -2,6 +2,10 @@
 
 ## Change log
 
+### Version 1.35
+* **Bugfix** Mouse wheel no longer scrolls the whole eFar screen. On X11/GTK and in terminal frames wheel events are reported as `mouse-4`/`mouse-5` and are now handled by eFar itself instead of the global `mwheel-scroll` command
+* **Bugfix** eFar buffer always fits its window, so it cannot be scrolled natively and shift all panels. Panel height is now calculated with `window-body-height` instead of `window-height`, which also includes the mode line, header line and window dividers
+
 ### Version 1.34
 * **Change** When starting eFar with universal argument (**C-u M-x efar**) the directory of current buffer is now opened in active panel instead of left panel
 * **Bugfix** Search inside files containing Cyrillic text works correctly now. Query string and search results are passed to background processes in UTF-8 encoding instead of ISO Latin-1, and contents of searched files are decoded automatically among common coding systems (UTF-8, windows-1251, koi8-r, ISO Latin variants)
