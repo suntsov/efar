@@ -5,7 +5,7 @@
 
 ;; Author: "Vladimir Suntsov" <vladimir@suntsov.online>
 ;; Maintainer: vladimir@suntsov.online
-;; Version: 1.35
+;; Version: 1.36
 ;; Package-Requires: ((emacs "26.1"))
 ;; Keywords: files
 ;; URL: https://github.com/suntsov/efar
@@ -46,7 +46,7 @@
 (require 'esh-mode)
 (require 'em-dirs)
 (require 'shell)
-(defconst efar-version 1.35 "Current eFar version number.")
+(defconst efar-version 1.36 "Current eFar version number.")
 (defvar efar-state nil)
 (defvar efar-mouse-down-p nil)
 (defvar efar-rename-map nil)
