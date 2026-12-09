@@ -2,6 +2,13 @@
 
 ## Change log
 
+### Unreleased
+* **Performance** File search is significantly faster: wildcard masks are compiled once, found files are sent to the main process in batches, file attributes are taken from the directory listing instead of being read again for every result, and text search reads/decodes each file once with incremental line counting
+* **Performance** Fast search reuses a cached directory listing instead of re-reading the directory on every keystroke, and treats the search string literally unless it contains `*`
+* **Performance** Subprocess message filtering and result draining no longer exhibit quadratic behavior or block indefinitely
+* **New** Search options `efar-search-max-file-size`, `efar-search-max-hits-per-file`, `efar-search-history-max` and `efar-search-ignored-directories`
+* **Bugfix** Directory symlink cycles are detected and skipped; regular expression text search uses the correct search function during encoding detection
+
 ### Version 1.34
 * **Change** When starting eFar with universal argument (**C-u M-x efar**) the directory of current buffer is now opened in active panel instead of left panel
 * **Bugfix** Search inside files containing Cyrillic text works correctly now. Query string and search results are passed to background processes in UTF-8 encoding instead of ISO Latin-1, and contents of searched files are decoded automatically among common coding systems (UTF-8, windows-1251, koi8-r, ISO Latin variants)
