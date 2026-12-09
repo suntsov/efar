@@ -5,7 +5,7 @@
 
 ;; Author: "Vladimir Suntsov" <vladimir@suntsov.online>
 ;; Maintainer: vladimir@suntsov.online
-;; Version: 1.33
+;; Version: 1.34
 ;; Package-Requires: ((emacs "26.1"))
 ;; Keywords: files
 ;; URL: https://github.com/suntsov/efar
@@ -30,7 +30,7 @@
 
 ;; To start eFar just type M-x efar.
 ;; When Efar is called with universal argument (C-u M-x efar),
-;; default-directory of actual buffer is automatically opened in left panel.
+;; default-directory of actual buffer is automatically opened in current panel.
 
 ;; Press <C-e ?> to show buffer with all available key bindings.
 
@@ -45,7 +45,7 @@
 (require 'esh-mode)
 (require 'em-dirs)
 (require 'shell)
-(defconst efar-version 1.33 "Current eFar version number.")
+(defconst efar-version 1.34 "Current eFar version number.")
 (defvar efar-state nil)
 (defvar efar-mouse-down-p nil)
 (defvar efar-rename-map nil)
@@ -220,8 +220,10 @@ This might be useful in some cases to avoid problems in eFar displaying."
   :group 'efar-search-parameters
   :type 'string)
 
-(defcustom efar-subprocess-coding 'iso-latin-1
-  "Coding system to use for background operations (file search, directory compare)."
+(defcustom efar-subprocess-coding 'utf-8
+  "Coding system to use for background operations (file search, directory compare).
+It must be able to encode all characters used in searched text, e.g.
+both Latin and Cyrillic ones."
   :group 'efar-search-parameters
   :type 'symbol)
 
@@ -4192,6 +4194,48 @@ Case is ignored when IGNORE-CASE? is t."
     (cancel-timer efar-search-update-results-timer))
   (setq efar-search-update-results-timer nil))
 
+(defun efar-search-read-file-decoded (file text)
+  "Read contents of FILE as decoded string and return it.
+Plain ASCII TEXT matches identically no matter which coding system is chosen, so
+contents are read the regular way for it. Otherwise coding system is chosen as
+follows: contents that round-trip through UTF-8 unchanged are decoded as UTF-8;
+if they do not, first decoding that contains TEXT among known single-byte coding
+systems wins, otherwise contents are decoded as UTF-8."
+  (if (not (multibyte-string-p text))
+      ;; fast path for ASCII-only queries: decoding choice does not affect matching
+      (with-temp-buffer
+	(insert-file-contents file)
+	(buffer-string))
+    (let ((coding-systems '(cp1251 cp866 koi8-r latin-2 latin-4 latin-9))
+	  (case-fold-search t)
+	  (decoded nil))
+      (let* ((raw (with-temp-buffer
+		    (let ((coding-system-for-read 'no-conversion))
+		      (insert-file-contents-literally file))
+		    (buffer-string)))
+	     ;; strip UTF-8 byte order mark before validation so that BOM-ed files
+	     ;; pass the round-trip check just like non-BOM ones
+	     (body (if (and (>= (length raw) 3)
+			    (= (aref raw 0) 226)
+			    (= (aref raw 1) 187)
+			    (= (aref raw 2) 191))
+		       (substring raw 3)
+		     raw))
+	     (utf8 (decode-coding-string body 'utf-8)))
+	(if (equal (encode-coding-string utf8 'utf-8) body)
+	    (replace-regexp-in-string "\r" "" utf8)
+	  ;; contents are not UTF-8: pick first legacy coding that holds the text
+	  (dolist (cs coding-systems)
+	    (unless decoded
+	      (let ((try (replace-regexp-in-string "\r" "" (decode-coding-string raw cs))))
+		(when (with-temp-buffer
+			(insert try)
+			(goto-char 0)
+			(search-forward text nil t))
+		  (setq decoded try)))))
+	  (or decoded
+	      (replace-regexp-in-string "\r" "" utf8)))))))
+
 (defun efar-search-process-file (args)
   "Search text in the file according to the parameters defined in ARGS."
   (let ((file (cdr (assoc :file args)))
@@ -4204,9 +4248,9 @@ Case is ignored when IGNORE-CASE? is t."
 	  (let ((hits (let ((hits '())
 			    (case-fold-search ignore-case?) ;; case insensitive search when ignore-case? is t
 			    (search-func (if regexp? 're-search-forward 'search-forward))) ;; use regular expression for search when regexp? is t
-			;; open file in temp buffer
+			;; open file in temp buffer decoding its contents properly
 			(with-temp-buffer
-			  (insert-file-contents file)
+			  (insert (efar-search-read-file-decoded file text))
 			  (goto-char 0)
 			  ;; do search the text
 			  (while (funcall search-func text nil t)

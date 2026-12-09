@@ -2,8 +2,10 @@
 
 ## Change log
 
-### In development
-* Extracting files from archives
+### Version 1.34
+* **Change** When starting eFar with universal argument (**C-u M-x efar**) the directory of current buffer is now opened in active panel instead of left panel
+* **Bugfix** Search inside files containing Cyrillic text works correctly now. Query string and search results are passed to background processes in UTF-8 encoding instead of ISO Latin-1, and contents of searched files are decoded automatically among common coding systems (UTF-8, windows-1251, koi8-r, ISO Latin variants)
+* **Performance** Searching with plain ASCII queries skips decoding-selection processing
 
 ### Version 1.33
 * **Bugfix** Do not restart subprocesses each time after background task execution

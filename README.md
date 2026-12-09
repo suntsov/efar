@@ -25,7 +25,7 @@ The way of key binding customization has been also changed. Please read **How to
 ## Usage
 To start eFar just type **M-x efar**.
 
-When Efar is called with universal argument, default-directory of actual buffer is automatically opened in left panel - **C-u M-x efar**.
+When Efar is called with universal argument, default-directory of actual buffer is automatically opened in current panel - **C-u M-x efar**.
 
 ## Changelog
 See [NEWS.md](NEWS.md).
