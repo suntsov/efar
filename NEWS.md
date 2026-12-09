@@ -2,7 +2,7 @@
 
 ## Change log
 
-### Unreleased
+### Version 1.35
 * **Performance** File search is significantly faster: wildcard masks are compiled once, found files are sent to the main process in batches, file attributes are taken from the directory listing instead of being read again for every result, and text search reads/decodes each file once with incremental line counting
 * **Performance** Fast search reuses a cached directory listing instead of re-reading the directory on every keystroke, and treats the search string literally unless it contains `*`
 * **Performance** Subprocess message filtering and result draining no longer exhibit quadratic behavior or block indefinitely
