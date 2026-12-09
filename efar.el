@@ -39,6 +39,7 @@
 ;;; Code:
 
 (require 'subr-x)
+(require 'cl-lib)
 (require 'filenotify)
 (require 'dired)
 (require 'eshell)
@@ -62,6 +63,13 @@
 (defvar efar-search-running-p nil)
 (defvar efar-search-last-command-params nil)
 (defvar efar-search-history nil)
+;; Accumulator for batched search results sent to the main process.
+(defvar efar-search-pending-results nil)
+(defvar efar-search-pending-results-count 0)
+(defvar efar-search-last-flush-time 0)
+;; Cache of raw directory listings used to avoid re-reading a directory on
+;; each keystroke of fast search.  Keys are (SIDE . MODE).
+(defvar efar-file-list-cache (make-hash-table :test 'equal))
 
 ;; variables for directory compare
 (defvar efar-dir-diff-results (make-hash-table :test 'equal))
@@ -231,6 +239,37 @@ both Latin and Cyrillic ones."
   "Follow directory symlinks when searching?"
   :group 'efar-search-parameters
   :type 'boolean)
+
+(defcustom efar-search-max-file-size (* 16 1024 1024)
+  "Maximum size in bytes of a file to search text in.
+Files larger than this are skipped and reported as errors.
+Set to nil to disable the limit."
+  :group 'efar-search-parameters
+  :type '(choice (const :tag "No limit" nil) integer))
+
+(defcustom efar-search-max-hits-per-file 1000
+  "Maximum number of matching lines reported per file.
+Set to nil to disable the limit."
+  :group 'efar-search-parameters
+  :type '(choice (const :tag "No limit" nil) integer))
+
+(defcustom efar-search-history-max 20
+  "Maximum number of searches kept in the search history."
+  :group 'efar-search-parameters
+  :type 'integer)
+
+(defcustom efar-search-ignored-directories nil
+  "List of regular expressions matching directory names to skip during search.
+Regular expressions are matched against the base name of a directory.
+The default value is nil, which means that no directories are skipped."
+  :group 'efar-search-parameters
+  :type '(repeat regexp))
+
+(defconst efar-search-result-batch-size 256
+  "Number of search results sent to the main process in one message.")
+
+(defconst efar-search-result-flush-interval 0.25
+  "Maximum time in seconds between batches of search results.")
 
 ;; helper macros and functions
 (defmacro efar-with-notification-disabled(&rest body)
@@ -467,7 +506,9 @@ REINIT? is a boolean indicating that configuration should be generated enew."
   
   (efar-set 0 :splitter-shift)
   
-  (efar-set 0 :next-hint-number))
+  (efar-set 0 :next-hint-number)
+
+  (clrhash efar-file-list-cache))
 
 (defun efar-get (&rest keys)
   "Get value stored by KEYS."
@@ -1482,34 +1523,55 @@ K is a character typed by the user."
       
       ;; get the list of files in current directory with names matching the search string
       (let* ((side (efar-get :current-panel))
-	     (filtered-list (mapcan (lambda (e)
-				      (when (string-match str (if (equal (efar-get :panels side :mode) :files)
-								  (efar-get-short-file-name e)
-								(car e)))
-					(list (car e))))
-				    (efar-get :panels side :files))))
+	     (mode (efar-get :panels side :mode))
+	     (file-disp-mode (car (efar-get :panels side :view mode :file-disp-mode)))
+	     (full-name? (and (equal mode :files)
+			      (equal file-disp-mode :long)))
+	     (pattern (if (cl-position ?* str)
+			  (wildcard-to-regexp str)
+			(regexp-quote str))))
 	
-	;; if user pressed key binding to go to next or previous occurence
-	;; shift selector accordingly
-	(cond ((equal k :next)
-	       (if (= (+ (efar-get :fast-search-occur) 1) (length filtered-list))
-		   (efar-set 0 :fast-search-occur)
-		 (efar-set (+ 1 (efar-get :fast-search-occur)) :fast-search-occur)))
-	      
-	      ((equal k :prev)
-	       (if (= (efar-get :fast-search-occur) 0)
-		   (efar-set (- (length filtered-list) 1) :fast-search-occur)
-		 (efar-set (- (efar-get :fast-search-occur) 1) :fast-search-occur))))
-	
-	;; store search string
+	;; store the search string and rebuild the (possibly filtered) file list.
+	;; The cached directory listing is reused here so that fast search does
+	;; not stat every file in the directory on each keystroke.
 	(efar-set str :fast-search-string)
-	(efar-get-file-list side)
+	(efar-get-file-list side t)
 	
-	;; navigate to matched file
-	(let ((file-name (or (nth (efar-get :fast-search-occur) filtered-list) "")))
-	  (efar-go-to-file file-name nil 0))
-	
-	(efar-write-enable (efar-redraw))))))
+	(let ((filtered-list
+	       (cl-loop for e in (efar-get :panels side :files)
+			when (string-match-p pattern
+					     (if (equal mode :files)
+						 (if full-name?
+						     (car e)
+						   (efar-get-short-file-name e))
+					       (car e)))
+			collect (car e))))
+
+	  ;; if user pressed key binding to go to next or previous occurence
+	  ;; shift selector accordingly
+	  (cond ((equal k :next)
+		 (if (or (null filtered-list)
+			 (= (+ (efar-get :fast-search-occur) 1)
+			    (length filtered-list)))
+		     (efar-set 0 :fast-search-occur)
+		   (efar-set (+ 1 (efar-get :fast-search-occur))
+			     :fast-search-occur)))
+
+		((equal k :prev)
+		 (if (or (null filtered-list)
+			 (= (efar-get :fast-search-occur) 0))
+		     (efar-set (max 0 (- (length filtered-list) 1))
+			       :fast-search-occur)
+		   (efar-set (- (efar-get :fast-search-occur) 1)
+			     :fast-search-occur))))
+
+	  ;; navigate to matched file
+	  (let ((file-name (or (nth (efar-get :fast-search-occur)
+				    filtered-list)
+			       "")))
+	    (efar-go-to-file file-name nil 0))
+
+	  (efar-write-enable (efar-redraw)))))))
 
 (defun efar-quit-fast-search (&optional no-refresh?)
   "Quite fast search mode.
@@ -1829,65 +1891,76 @@ When FOR-READ? is t switch back to eFar buffer."
   (string= (file-name-as-directory dir)
 	   (file-name-directory (directory-file-name dir))))
 
-(defun efar-get-file-list (side)
-  "Read file list for the directory showed in panel SIDE."
+(defun efar-get-file-list (side &optional no-read?)
+  "Read file list for the directory showed in panel SIDE.
+When NO-READ? is t and a cached listing for the current directory is
+available, reuse it instead of reading the directory from disk.  This is
+used by fast search to avoid stat'ing all files on every keystroke."
   (let* ((filter (efar-get :panels side :file-filter))
 	 (fast-search-string (efar-get :fast-search-string))
 	 (mode (efar-get :panels side :mode))
+	 (dir (efar-get :panels side :dir))
+	 (file-disp-mode (car (efar-get :panels side :view mode :file-disp-mode)))
+	 (filter-nonempty? (and filter (> (length filter) 0)))
+	 (filter-regexp (and filter-nonempty? (wildcard-to-regexp filter)))
+	 (fast-search-regexp
+	  (and efar-fast-search-filter-enabled-p
+	       fast-search-string
+	       (if (cl-position ?* fast-search-string)
+		   (wildcard-to-regexp fast-search-string)
+		 (regexp-quote fast-search-string))))
+	 (fast-search-full-name? (equal file-disp-mode :long))
+	 (cache-key (cons side mode))
+	 (cached (and (equal mode :files)
+		      (gethash cache-key efar-file-list-cache)))
+	 (raw-files
+	  (if (and no-read? cached
+		   (equal (nth 0 cached) dir)
+		   (equal (nth 1 cached) mode))
+	      (nth 2 cached)
+	    (efar-get-file-list-int side mode)))
 	 (root? (cond ((equal mode :dir-diff)
 		       (null efar-dir-diff-current-dir))
 		      ((equal mode :archive)
-		       nil)		     
+		       nil)
 		      ((not (equal mode :files))
 		       t)
 		      (t
-		       (efar-is-root-directory (efar-get :panels side :dir))))))
-    (efar-set
-     ;; if we are not in the root directory, we add entry to go up
-     (append (unless root? (list (list ".." t)))
-	     ;; change order of files according to selected mode (ASC or DESC)
-	     (efar-set-files-order
-	      
-	      ;; build file list
-	      (let ((files
-		     ;; remove entries "." and ".." and filter file list according to selected wildcard
-		     (cl-remove-if
-		      (lambda (f)  (or
-				    (string-suffix-p "/." (car f))
-				    (string-suffix-p "/.." (car f))
-				    (and (or (not (cadr f))
-					     efar-filter-directories-p)
-					 (not (string-suffix-p "/.." (car f)))
-					 (> (length filter) 0 )
-					 (not (string-match (wildcard-to-regexp filter) (car f))))
-				    (and efar-fast-search-filter-enabled-p
-					 fast-search-string
-					 (not (string-match (if (cl-position ?* fast-search-string) (wildcard-to-regexp fast-search-string) fast-search-string)
-							    (if (equal (car (efar-get :panels side :view (efar-get :panels side :mode) :file-disp-mode)) :long)
-								(car f)
-							      (efar-get-short-file-name f)))))))
-		      
-		      ;; get files and attributes
-		      (efar-get-file-list-int side mode)))
-		    
-		    
-		    ;; get selected sort function
-		    ;; we do sorting only in modes :files, :search and :archive
-		    (sort-function (cond ((or (equal mode :files)
-					      (equal mode :archive)
-					      (and (equal mode :search)
-						   (not efar-search-running-p)))
-					  (efar-get-sort-function (efar-get :panels side :sort-function-name)))
-					 ((equal mode :dir-diff)
-					  'efar-sort-files-by-name-dir-diff))))
-		
-	 	;;sort file list according to selected sort function
-		(if sort-function
-		    (sort files sort-function)
-		  files))
-	      
-	      side))
-     :panels side :files)))
+		       (efar-is-root-directory dir))))
+	 (files
+	  (cl-remove-if
+	   (lambda (f)
+	     (or
+	      (string-suffix-p "/." (car f))
+	      (string-suffix-p "/.." (car f))
+	      (and (or (not (cadr f)) efar-filter-directories-p)
+		   (not (string-suffix-p "/.." (car f)))
+		   filter-nonempty?
+		   (not (string-match filter-regexp (car f))))
+	      (and fast-search-regexp
+		   (not (string-match fast-search-regexp
+				      (if fast-search-full-name?
+					  (car f)
+					(efar-get-short-file-name f)))))))
+	   raw-files))
+	 (sort-function
+	  (cond ((or (equal mode :files)
+		     (equal mode :archive)
+		     (and (equal mode :search)
+			  (not efar-search-running-p)))
+		 (efar-get-sort-function
+		  (efar-get :panels side :sort-function-name)))
+		((equal mode :dir-diff)
+		 'efar-sort-files-by-name-dir-diff))))
+    (when (equal mode :files)
+      (puthash cache-key (list dir mode raw-files) efar-file-list-cache))
+    (let ((files (if sort-function
+		     (sort files sort-function)
+		   files)))
+      (efar-set
+       (append (unless root? (list (list ".." t)))
+	       (efar-set-files-order files side))
+       :panels side :files))))
 
 (defun efar-get-file-list-int (side mode)
   "Prepare file list in panel SIDE.
@@ -3843,6 +3916,19 @@ this subprocess is registered in the list of clients."
       (set-process-query-on-exit-flag proc nil)
       (push (process-name proc) efar-subprocess-clients))))
 
+(defun efar-search-add-result (file attrs lines)
+  "Add a search result for FILE with ATTRS and matching LINES.
+ATTRS are taken from the search process when available, otherwise they
+are read from disk.  Files that disappeared during the search are ignored."
+  (when file
+    (let ((attrs (or attrs
+		     (condition-case nil
+			 (file-attributes file 'string)
+		       (error nil)))))
+      (when attrs
+	(push (cons file (append attrs (list lines)))
+	      efar-search-results)))))
+
 (defun efar-subprocess-process-message (proc message-type data)
   "Process a message from a subprocess PROC.
 Message consists of MESSAGE-TYPE and DATA."
@@ -3851,9 +3937,16 @@ Message consists of MESSAGE-TYPE and DATA."
     (pcase message-type
       ;; message from subprocess about found files
       ;; we just push this file to the search result list
-      (:found-file (let* ((file (cdr (assoc :name data)))
-			  (attrs (file-attributes file 'string)))
-		     (push (append (push file attrs) (list (cdr (assoc :lines data)))) efar-search-results)))
+      (:found-file
+       (efar-search-add-result (cdr (assoc :name data))
+			       (cdr (assoc :attrs data))
+			       (cdr (assoc :lines data))))
+      ;; message with a batch of found files (sent by the search manager)
+      (:found-files
+       (dolist (item data)
+	 (efar-search-add-result (cdr (assoc :name item))
+				 (cdr (assoc :attrs item))
+				 (cdr (assoc :lines item)))))
       
       (:file-comp-result (let* ((key (cdr (assoc :key data)))
 				(comp-result (cdr (assoc :result data)))
@@ -3950,11 +4043,7 @@ Waits for commands in standard input."
 		;; FILE SEARCH COMMANDS
 		;; command to start the search (relevant for search manager only)
 		(:start-search
-		 (progn
-		   (efar-search-int-start-search args)
-		   (cl-loop for proc in efar-subprocess-processes do
-			    (while (accept-process-output proc 1)))
-		   (while (accept-process-output nil 1))))
+		 (efar-search-int-start-search args))
 		
 		;; command to subprocess to search text in the file
 		(:search-in-file
@@ -3991,7 +4080,8 @@ Waits for commands in standard input."
   "Filter function for the subprocess server.
 Processes message STRING arriving from subprocess PROC."
   (let ((pending (assoc proc efar-subprocess-pending-messages))
-	message
+	(message nil)
+	(start 0)
 	index)
     (unless pending
       (setq efar-subprocess-pending-messages (cons (cons proc "") efar-subprocess-pending-messages))
@@ -3999,18 +4089,16 @@ Processes message STRING arriving from subprocess PROC."
     
     (setq message (concat (cdr pending) string))
     
-    (while (setq index (string-match "\n" message))
-      (setq index (1+ index))
-      
-      (let* ((res (car (read-from-string (substring message 0 index))))
+    (while (setq index (string-match "\n" message start))
+      (let* ((end (1+ index))
+	     (res (car (read-from-string (substring message start end))))
 	     (message-type (car res))
 	     (data (cdr res)))
 	;; process message once we get full one (messages are separated by \n)
-	(efar-subprocess-process-message proc message-type data))
-      
-      (setq message (substring message index)))
+	(efar-subprocess-process-message proc message-type data)
+	(setq start end)))
     
-    (setcdr pending message)))
+    (setcdr pending (substring message start))))
 
 (defun efar-subprocess-get-next-process ()
   "Get next subprocess from the pool.
@@ -4118,7 +4206,8 @@ Restart subprocesses finally."
 
 (defun efar-search-finished ()
   "Function is called when search is finished."
-  (while (accept-process-output))
+  ;; Drain pending output, but do not block indefinitely.
+  (accept-process-output nil 0.1)
   ;; cancel update timer
   (when (timerp efar-search-update-results-timer)
     (cancel-timer efar-search-update-results-timer))
@@ -4130,7 +4219,47 @@ Restart subprocesses finally."
 
   (push (cons efar-search-last-command-params efar-search-results) efar-search-history)
   
+  (when (and efar-search-history-max
+	     (> (length efar-search-history) efar-search-history-max))
+    (setf efar-search-history
+	  (cl-subseq efar-search-history 0 efar-search-history-max)))
+
   (efar-change-panel-mode :search))
+
+(defun efar-search-report (type data)
+  "Send a message of TYPE with DATA to the main process."
+  (process-send-string efar-subprocess-server
+		       (concat (prin1-to-string (cons type data)) "\n")))
+
+(defun efar-search-report-error (file message)
+  "Report that FILE was skipped because of MESSAGE."
+  (efar-search-report :file-error (cons file message)))
+
+(defun efar-search-flush-results ()
+  "Send accumulated search results to the main process."
+  (when efar-search-pending-results
+    (efar-search-report :found-files (nreverse efar-search-pending-results))
+    (setq efar-search-pending-results nil
+	  efar-search-pending-results-count 0
+	  efar-search-last-flush-time (float-time))))
+
+(defun efar-search-report-file (file attrs lines)
+  "Accumulate a found FILE with ATTRS and matching LINES.
+Results are sent to the main process in batches."
+  (push (list (cons :name file) (cons :attrs attrs) (cons :lines lines))
+	efar-search-pending-results)
+  (cl-incf efar-search-pending-results-count)
+  (when (or (>= efar-search-pending-results-count efar-search-result-batch-size)
+	    (> (- (float-time) efar-search-last-flush-time)
+	       efar-search-result-flush-interval))
+    (efar-search-flush-results)))
+
+(defun efar-search-ignored-directory-p (dir)
+  "Return non-nil when DIR matches `efar-search-ignored-directories'."
+  (and efar-search-ignored-directories
+       (let ((name (file-name-nondirectory (directory-file-name dir))))
+	 (cl-some (lambda (re) (string-match-p re name))
+		  efar-search-ignored-directories))))
 
 (defun efar-search-int-start-search (args)
   "Start file search with parameters defined in ARGS in the subprocess.
@@ -4139,74 +4268,102 @@ Executed in search manager process."
 	(wildcards (cdr (assoc :wildcards args)))
 	(text (cdr (assoc :text args)))
 	(regexp? (or (cdr (assoc :regexp? args)) nil))
-	(ignore-case? (or (cdr (assoc :ignore-case? args)) nil)))
+	(ignore-case? (or (cdr (assoc :ignore-case? args)) nil))
+	(efar-search-pending-results nil)
+	(efar-search-pending-results-count 0)
+	(efar-search-last-flush-time (float-time)))
     ;; do the search with given parameters
-    (efar-search-files-recursively dir wildcards text regexp? ignore-case?)
+    (unwind-protect
+	(efar-search-files-recursively dir wildcards text regexp? ignore-case?)
+      ;; send the last batch even when an error occurred during the search
+      (efar-search-flush-results))
     ;; once all files in the directory are processed, send command to subprocesses to finish work
     (cl-loop for proc in efar-subprocess-processes do
 	     (efar-subprocess-send-command proc :finished '()))
     ;; inform main process that manager finished the search
-    (process-send-string efar-subprocess-server (concat (prin1-to-string (cons :finished '())) "\n"))))
+    (efar-search-report :finished '())))
 
-(defun efar-search-files-recursively (dir wildcards &optional text regexp? ignore-case?)
+(defun efar-search-files-recursively (dir wildcards &optional text regexp? ignore-case?
+					  wildcard-regexps visited)
   "Main search function.
 Does the search for files in directory DIR.
 Files should match file mask(s) WILDCARDS.
 When TEXT is not nil given string is searched in the files.
 When REGEXP? is t text is treated as regular expression.
-Case is ignored when IGNORE-CASE? is t."
-  ;; loop over all entries in the DIR
-  (cl-loop for entry in (cl-remove-if (lambda(e) (or (string= (car e) ".") (string= (car e) ".."))) (directory-files-and-attributes dir nil nil t 'string)) do
-	   
-	   (let* ((symlink? (stringp (cadr entry)))
-		  (dir? (or (equal (cadr entry) t)
-			    (and symlink?
-				 (file-directory-p (cadr entry)))))
-		  (real-file-name (expand-file-name (if symlink?
-							(cadr entry)
-						      (car entry))
-						    dir)))
-	     
-	     ;; we process directory only if it is accessible
-	     ;; otherwise we skip it and report an error
-	     (if (and dir?
-		      (not (file-accessible-directory-p real-file-name)))
-		 (process-send-string  efar-subprocess-server (concat (prin1-to-string (cons :file-error (cons real-file-name "directory is inaccessible"))) "\n"))
-	       
-	       ;; when entry is a directory or a symlink pointing to the directory call function recursivelly for it
-	       (when (and dir?
-			  (or (not symlink?)
-			      efar-search-follow-symlinks-p))
-		 (efar-search-files-recursively real-file-name wildcards text regexp? ignore-case?))
-	       
-	       ;; when entry is a file or text for search inside files is not given
-	       (when (or (not dir?)
-			 (not text))
-		 
-		 ;; if file name matches any of given WILDCARDS
-		 (when (catch :matched
-			 (cl-loop for wildcard in wildcards do
-				  (when (string-match-p (wildcard-to-regexp wildcard) (car entry))
-				    (throw :matched t)))
-			 nil)
-		   ;; if text to search is given
-		   (if text
-		       ;; if file is readable then send file to subprocess to search the text inside
-		       (if (file-readable-p real-file-name)
-			   (progn
-			     ;; we do text search parallel sending files one by one to all subprocesses by turns
-			     (let* ((proc (efar-subprocess-get-next-process))
-				    (request (cons :search-in-file (list (cons :file real-file-name) (cons :text text) (cons :regexp? regexp?) (cons :ignore-case? ignore-case?)))))
-			       (when real-file-name
-				 (process-send-string proc (concat
-							    (prin1-to-string
-							     request)
-							    "\n")))))
-			 ;; otherwise skip it and report a file error
-			 (process-send-string  efar-subprocess-server (concat (prin1-to-string (cons :file-error (cons real-file-name "file is not readable"))) "\n")))
-		     
-		     ;; otherwise report about found file
-		     (process-send-string  efar-subprocess-server (concat (prin1-to-string (cons :found-file (list (cons :name real-file-name) (cons :lines '())))) "\n")))))))))
+Case is ignored when IGNORE-CASE? is t.
+WILDCARD-REGEXPS is an internal precompiled list of regexps for WILDCARDS.
+VISITED is an internal hash table used to avoid following symlink cycles."
+  (let* ((wildcard-regexps
+	  (or wildcard-regexps (mapcar #'wildcard-to-regexp wildcards)))
+	 (visited (or visited (make-hash-table :test 'equal)))
+	 (truename (or (condition-case nil
+			   (file-truename dir)
+			 (error dir))
+		       dir)))
+    ;; do not traverse the same directory twice (this also protects from
+    ;; symlink cycles when `efar-search-follow-symlinks-p' is non-nil)
+    (unless (gethash truename visited)
+      (puthash truename t visited)
+      (condition-case err
+	  (dolist (entry (directory-files-and-attributes dir nil nil t 'string))
+	    (let* ((name (car entry))
+		   (attrs (cdr entry))
+		   (symlink? (stringp (car attrs)))
+		   (target (and symlink? (car attrs)))
+		   (dir? (or (eq (car attrs) t)
+			     (and symlink?
+				  (file-directory-p
+				   (expand-file-name target dir)))))
+		   (real-file-name (expand-file-name
+				    (if symlink? target name)
+				    dir))
+		   ;; for symlinks the reported name is the link target, so
+		   ;; use target attributes to keep results consistent
+		   (reported-attrs
+		    (if symlink?
+			(or (condition-case nil
+				(file-attributes real-file-name 'string)
+			      (error nil))
+			    attrs)
+		      attrs)))
+	      (unless (member name '("." ".."))
+		;; when entry is a directory or a symlink pointing to a directory
+		;; call function recursively for it
+		(when (and dir?
+			   (or (not symlink?) efar-search-follow-symlinks-p)
+			   (not (efar-search-ignored-directory-p real-file-name)))
+		  (efar-search-files-recursively real-file-name wildcards
+						 text regexp? ignore-case?
+						 wildcard-regexps visited))
+		;; when entry is a file or text for search inside files is not given
+		(when (or (not dir?) (not text))
+		  ;; if file name matches any of given WILDCARDS
+		  (when (cl-some (lambda (re) (string-match-p re name))
+				 wildcard-regexps)
+		    (if text
+			;; send file to a subprocess to search the text inside
+			(let ((size (nth 7 attrs)))
+			  (if (and efar-search-max-file-size
+				   size
+				   (> size efar-search-max-file-size))
+			      (efar-search-report-error real-file-name
+							"file is too large")
+			    (process-send-string
+			     (efar-subprocess-get-next-process)
+			     (concat
+			      (prin1-to-string
+			       (cons :search-in-file
+				     (list (cons :file real-file-name)
+					   (cons :attrs reported-attrs)
+					   (cons :text text)
+					   (cons :regexp? regexp?)
+					   (cons :ignore-case? ignore-case?))))
+			      "\n"))))
+		      ;; otherwise report about found file
+		      (efar-search-report-file real-file-name
+					       reported-attrs '())))))))
+	(error
+	 (efar-search-report-error dir (error-message-string err)))))))
 
 (defun efar-search-clearup ()
   "."
@@ -4219,21 +4376,22 @@ Case is ignored when IGNORE-CASE? is t."
     (cancel-timer efar-search-update-results-timer))
   (setq efar-search-update-results-timer nil))
 
-(defun efar-search-read-file-decoded (file text)
-  "Read contents of FILE as decoded string and return it.
-Plain ASCII TEXT matches identically no matter which coding system is chosen, so
-contents are read the regular way for it. Otherwise coding system is chosen as
-follows: contents that round-trip through UTF-8 unchanged are decoded as UTF-8;
-if they do not, first decoding that contains TEXT among known single-byte coding
-systems wins, otherwise contents are decoded as UTF-8."
+(defun efar-search-insert-file-decoded (file text &optional regexp?)
+  "Insert contents of FILE decoded according to TEXT into current buffer.
+Plain ASCII TEXT matches identically no matter which coding system is
+chosen, so contents are read the regular way for it.  Otherwise coding
+system is chosen as follows: contents that round-trip through UTF-8
+unchanged are decoded as UTF-8; if they do not, first decoding that
+contains TEXT among known single-byte coding systems wins, otherwise
+contents are decoded as UTF-8.
+When REGEXP? is t TEXT is treated as a regular expression."
   (if (not (multibyte-string-p text))
       ;; fast path for ASCII-only queries: decoding choice does not affect matching
-      (with-temp-buffer
-	(insert-file-contents file)
-	(buffer-string))
+      (insert-file-contents file)
     (let ((coding-systems '(cp1251 cp866 koi8-r latin-2 latin-4 latin-9))
 	  (case-fold-search t)
-	  (decoded nil))
+	  (decoded nil)
+	  (query-regexp (if regexp? text (regexp-quote text))))
       (let* ((raw (with-temp-buffer
 		    (let ((coding-system-for-read 'no-conversion))
 		      (insert-file-contents-literally file))
@@ -4248,50 +4406,65 @@ systems wins, otherwise contents are decoded as UTF-8."
 		     raw))
 	     (utf8 (decode-coding-string body 'utf-8)))
 	(if (equal (encode-coding-string utf8 'utf-8) body)
-	    (replace-regexp-in-string "\r" "" utf8)
+	    (insert (replace-regexp-in-string "\r" "" utf8))
 	  ;; contents are not UTF-8: pick first legacy coding that holds the text
 	  (dolist (cs coding-systems)
 	    (unless decoded
 	      (let ((try (replace-regexp-in-string "\r" "" (decode-coding-string raw cs))))
-		(when (with-temp-buffer
-			(insert try)
-			(goto-char 0)
-			(search-forward text nil t))
+		(when (string-match-p query-regexp try)
 		  (setq decoded try)))))
-	  (or decoded
-	      (replace-regexp-in-string "\r" "" utf8)))))))
+	  (insert (or decoded
+		      (replace-regexp-in-string "\r" "" utf8))))))))
 
 (defun efar-search-process-file (args)
   "Search text in the file according to the parameters defined in ARGS."
   (let ((file (cdr (assoc :file args)))
+	(attrs (cdr (assoc :attrs args)))
 	(text (cdr (assoc :text args)))
 	(regexp? (or (cdr (assoc :regexp? args)) nil))
 	(ignore-case? (or (cdr (assoc :ignore-case? args)) nil)))
     (when (and file text)
       
       (condition-case error
-	  (let ((hits (let ((hits '())
-			    (case-fold-search ignore-case?) ;; case insensitive search when ignore-case? is t
-			    (search-func (if regexp? 're-search-forward 'search-forward))) ;; use regular expression for search when regexp? is t
-			;; open file in temp buffer decoding its contents properly
-			(with-temp-buffer
-			  (insert (efar-search-read-file-decoded file text))
-			  (goto-char 0)
-			  ;; do search the text
-			  (while (funcall search-func text nil t)
-			    ;; store line number and whole line where searched text occurs
-			    (push (cons (line-number-at-pos)
-					(replace-regexp-in-string "\n" "" (thing-at-point 'line t)))
-				  hits)
-			    (forward-line)))
-			
-			(reverse hits))))
+	  (let ((hits
+		 (with-temp-buffer
+		   ;; open file in temp buffer decoding its contents properly
+		   (efar-search-insert-file-decoded file text regexp?)
+		   (goto-char (point-min))
+		   (let ((hits '())
+			 (hits-count 0)
+			 (line 1)
+			 (last-pos (point-min))
+			 (case-fold-search ignore-case?) ;; case insensitive search when ignore-case? is t
+			 (search-func (if regexp? 're-search-forward 'search-forward))) ;; use regular expression for search when regexp? is t
+		     (catch :hit-limit
+		       ;; do search the text
+		       (while (funcall search-func text nil t)
+			 ;; store line number and whole line where searched text occurs
+			 (cl-incf line (count-lines last-pos (line-beginning-position)))
+			 (push (cons line
+				     (buffer-substring-no-properties
+				      (line-beginning-position)
+				      (line-end-position)))
+			       hits)
+			 (cl-incf hits-count)
+			 (when (and efar-search-max-hits-per-file
+				    (>= hits-count efar-search-max-hits-per-file))
+			   (throw :hit-limit t))
+			 ;; report at most one hit per line, like before
+			 (forward-line 1)
+			 (setq last-pos (point))
+			 (cl-incf line)))
+		     (nreverse hits)))))
 	    ;; if text is found in the file send information to main process
 	    (when hits
-	      (process-send-string  efar-subprocess-server (concat (prin1-to-string (cons :found-file (list (cons :name file) (cons :lines hits)))) "\n"))))
+	      (efar-search-report :found-file
+				  (list (cons :name file)
+					(cons :attrs attrs)
+					(cons :lines hits)))))
 	;; if any error occur skip file and report an error
 	(error
-	 (process-send-string efar-subprocess-server (concat (prin1-to-string (cons :file-error (cons file (error-message-string error)))) "\n")))))))
+	 (efar-search-report-error file (error-message-string error)))))))
 
 (defun efar-show-search-results (&optional side)
   "Show search results in panel SIDE."

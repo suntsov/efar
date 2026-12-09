@@ -3,6 +3,13 @@
 ## Change log
 
 ### Version 1.35
+* **Performance** File search is significantly faster: wildcard masks are compiled once, found files are sent to the main process in batches, file attributes are taken from the directory listing instead of being read again for every result, and text search reads/decodes each file once with incremental line counting
+* **Performance** Fast search reuses a cached directory listing instead of re-reading the directory on every keystroke, and treats the search string literally unless it contains `*`
+* **Performance** Subprocess message filtering and result draining no longer exhibit quadratic behavior or block indefinitely
+* **New** Search options `efar-search-max-file-size`, `efar-search-max-hits-per-file`, `efar-search-history-max` and `efar-search-ignored-directories`
+* **Bugfix** Directory symlink cycles are detected and skipped; regular expression text search uses the correct search function during encoding detection
+
+### Version 1.35
 * **Bugfix** Mouse wheel no longer scrolls the whole eFar screen. On X11/GTK and in terminal frames wheel events are reported as `mouse-4`/`mouse-5` and are now handled by eFar itself instead of the global `mwheel-scroll` command
 * **Bugfix** eFar buffer always fits its window, so it cannot be scrolled natively and shift all panels. Panel height is now calculated with `window-body-height` instead of `window-height`, which also includes the mode line, header line and window dividers
 
