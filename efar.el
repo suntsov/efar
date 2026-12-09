@@ -5,7 +5,7 @@
 
 ;; Author: "Vladimir Suntsov" <vladimir@suntsov.online>
 ;; Maintainer: vladimir@suntsov.online
-;; Version: 1.34
+;; Version: 1.35
 ;; Package-Requires: ((emacs "26.1"))
 ;; Keywords: files
 ;; URL: https://github.com/suntsov/efar
@@ -46,7 +46,7 @@
 (require 'esh-mode)
 (require 'em-dirs)
 (require 'shell)
-(defconst efar-version 1.34 "Current eFar version number.")
+(defconst efar-version 1.35 "Current eFar version number.")
 (defvar efar-state nil)
 (defvar efar-mouse-down-p nil)
 (defvar efar-rename-map nil)
@@ -1151,7 +1151,10 @@ When NOTIFY-WITH-COLOR? is t then blink red."
       (efar-process-mouse-drag event))
      
      ;; MOUSE WHEEL SCROLLED
-     ((string-match-p "wheel-" (symbol-name click-type))
+     ;; Wheel events are platform dependent: Windows and NS frames report
+     ;; `wheel-up'/`wheel-down', while X11 (GTK) and terminal frames report
+     ;; `mouse-4'/`mouse-5' (see `mouse-wheel-down-event' in mwheel.el).
+     ((memq click-type '(wheel-up wheel-down mouse-4 mouse-5))
       (efar-process-mouse-wheel event))
      
      ;; BUTTON CLICKED
@@ -1364,10 +1367,15 @@ The point where mouse click occurred determined out of EVENT parameters."
 (defun efar-process-mouse-wheel (event)
   "Do actions when mouse wheel is scrolled.
 The point where mouse scroll occurred determined out of EVENT parameters."
-  (efar-move-cursor (if (string-match-p "down$" (symbol-name (car event)))
-			:right
-		      :left)
-		    'no-auto-read))
+  ;; Wheel events are platform dependent: `wheel-down' is reported on
+  ;; Windows and NS, while X11 (GTK) and terminal frames report `mouse-5'
+  ;; for the same physical direction (see `mouse-wheel-up-event' in
+  ;; mwheel.el).
+  (let ((button (car event)))
+    (efar-move-cursor (if (memq button '(wheel-down mouse-5))
+			  :right
+			:left)
+		      'no-auto-read)))
 
 (defun efar-do-change-directory ()
   "Go to specific directory."
@@ -2461,7 +2469,17 @@ Execute it unless DONT-RUN? is t."
   (let ((efar-window (get-buffer-window efar-buffer-name)))
     (efar-set (- (window-width efar-window) 1) :window-width)
     (efar-set (window-height efar-window) :window-height)
-    (efar-set (- (window-height efar-window) 6 efar-height-correction) :panel-height)))
+    ;; `window-height' includes the mode line, the header line and window
+    ;; dividers, and it rounds up when the window's pixel height is not a
+    ;; multiple of the character height.  The number of lines which are
+    ;; actually visible in the window body is returned by
+    ;; `window-body-height'.  Using `window-height' could make the eFar
+    ;; buffer taller than its window, in which case the window became
+    ;; scrollable and scrolling (e.g. with the mouse wheel) shifted the
+    ;; whole eFar screen instead of just the file list.  The buffer has 5
+    ;; lines which are not file list lines: top border, header, details
+    ;; separator, details line and bottom border.
+    (efar-set (- (window-body-height efar-window) 5 efar-height-correction) :panel-height)))
 
 (defun efar-redraw (&optional reread-files?)
   "The main function to output content of eFar buffer.
@@ -2494,7 +2512,14 @@ When REREAD-FILES? is t then reread file list for both panels."
       (efar-output-file-details :right)
       ;; during drag we show hand pointer
       (when efar-mouse-down-p
-	(put-text-property (point-min) (point-max) 'pointer 'hand)))))
+	(put-text-property (point-min) (point-max) 'pointer 'hand)))
+    ;; Make sure the whole eFar screen is visible starting from its first
+    ;; line.  Otherwise the window can stay scrolled (e.g. after a scrolling
+    ;; command or a mouse wheel event which was not handled by eFar), which
+    ;; shifts all panels up and hides the top border.
+    (let ((window (get-buffer-window efar-buffer-name)))
+      (when window
+	(set-window-start window (point-min) t)))))
 
 (defun efar-do-reinit ()
   "Reinitialize eFar state."
@@ -5293,6 +5318,10 @@ Go to parent directory when GO-TO-PARENT? is not nil."
 			"<mouse-3>"
 			"<wheel-down>"
 			"<wheel-up>"
+			;; X11 (GTK) and terminal frames report the wheel as
+			;; `mouse-4'/`mouse-5' rather than `wheel-up'/`wheel-down'
+			"<mouse-4>"
+			"<mouse-5>"
 			"<C-mouse-1>"
 			"<C-down-mouse-1>"
 			"<S-mouse-1>"
