@@ -11,6 +11,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
+    - name: Fix apt repository issues
+      run: |
+          # Удалить проблемные источники
+          sudo rm -f /etc/apt/apt-mirrors.txt
+          
+          # Восстановить стандартные источники
+          sudo tee /etc/apt/sources.list > /dev/null <<EOF
+          deb http://archive.ubuntu.com/ubuntu $(lsb_release -cs) main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu $(lsb_release -cs)-updates main restricted universe multiverse
+          deb http://security.ubuntu.com/ubuntu $(lsb_release -cs)-security main restricted universe multiverse
+          EOF
+          
+          # Обновить список пакетов
+          sudo apt-get update
+      
+    - name: Install dependencies
+      run: |
+          sudo apt-get install -y gsasl-common || true
+          # Продолжить установку остальных зависимостей
     - name: Set up Python
       uses: actions/setup-python@v6
       with: { python-version: '3.10' }
